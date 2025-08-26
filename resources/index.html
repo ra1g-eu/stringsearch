@@ -1,0 +1,477 @@
+<!DOCTYPE html>
+<html lang="sk">
+<head>
+    <meta charset="UTF-8">
+    <title>Prehľadávač obsahu súborov '98</title>
+    <link rel="stylesheet" href="styles.css">
+
+    <script src="js/pdf.mjs" type="module"></script>
+    <script src="js/mammoth.browser.min.js"></script>
+    <script src="js/mpdf.mjs" type="module"></script>
+    <script src='js/tesseract.min.js'></script>
+    <script src="js/neutralino.js"></script>
+    <script src="js/main.js"></script>
+
+    <style>
+        html, body {
+            width: 100%;
+            height: 100%;
+            margin: 0;
+            padding: 0;
+            overflow: hidden;
+            font-family: 'MS Sans Serif', sans-serif;
+            background-color: #008080;
+        }
+
+        .failed {
+            background-color: orangered;
+        }
+
+        .ocr-success {
+            background-color: #FFFFE0;
+        }
+
+        .desktop {
+            display: flex;
+            justify-content: center;
+            align-items: center;
+        }
+
+        .window {
+            width: 100%;
+        }
+
+        .status-bar-field {
+            flex-grow: 1;
+            margin: 0 2px;
+        }
+
+        .results-container {
+            height: 303px;
+            overflow-y: auto;
+            border: 1px solid #808080;
+            background-color: white;
+        }
+
+        table {
+            width: 100%;
+            border-collapse: collapse;
+        }
+
+        th, td {
+            padding: 5px;
+            text-align: left;
+            border-bottom: 1px solid #ccc;
+        }
+
+        th {
+            position: sticky;
+            top: 0;
+            background: #c0c0c0;
+        }
+
+        .action-button {
+            width: 100px;
+        }
+
+        .progress-bar-container {
+            margin: 10px 0;
+        }
+    </style>
+</head>
+<body>
+<canvas id="ocrCanvas" style="display: none;"></canvas>
+<div class="desktop">
+    <div class="window">
+        <div class="title-bar" id="titleBar">
+            <div class="title-bar-text">Prehľadávač obsahu súborov</div>
+            <div class="title-bar-controls">
+                <button aria-label="Minimize"></button>
+                <button aria-label="Maximize"></button>
+                <button aria-label="Close" onclick="Neutralino.app.exit()"></button>
+            </div>
+        </div>
+        <div class="window-body">
+            <fieldset>
+                <legend>Možnosti vyhľadávania</legend>
+                <div class="field-row-stacked" style="margin-bottom: 10px;">
+                    <label for="searchString">Hľadaný text:</label>
+                    <input id="searchString" type="text" placeholder="Zadajte text na vyhľadanie...">
+                </div>
+                <div class="field-row">
+                    <label for="directoryPath" style="flex-grow: 0; margin-right: 5px;">Priečinok:</label>
+                    <input id="directoryPath" style="flex-grow: 1;" type="text" readonly
+                           placeholder="Vyberte priečinok...">
+                    <button id="selectDirBtn">Prehliadať...</button>
+                </div>
+            </fieldset>
+
+            <div class="progress-bar-container">
+                <div class="progress-indicator segmented">
+                        <span id="progressBar" class="progress-indicator-bar" style="width: 0;">
+                            <span id="progressText"
+                                  style="position: absolute; width: 100%; text-align: center; color: white; font-weight: bold;"></span>
+                        </span>
+                </div>
+            </div>
+
+            <div class="field-row" style="justify-content: center; margin-bottom: 10px;">
+                <button id="startSearchBtn" class="action-button" disabled>Spustiť hľadanie</button>
+                <button id="stopSearchBtn" class="action-button" disabled>Zastaviť</button>
+            </div>
+
+            <div class="sunken-panel results-container">
+                <table id="resultsTable">
+                    <thead>
+                    <tr>
+                        <th>Názov súboru</th>
+                        <th>Cesta</th>
+                        <th>Akcia</th>
+                    </tr>
+                    </thead>
+                    <tbody>
+                    </tbody>
+                </table>
+            </div>
+
+            <div class="status-bar">
+                <p id="filesScanned" class="status-bar-field">Prehľadaných súborov: 0</p>
+                <p id="matchesFound" class="status-bar-field">Nájdených zhôd: 0</p>
+                <p id="searchStatus" class="status-bar-field">Stav: Nečinný</p>
+            </div>
+        </div>
+    </div>
+</div>
+
+<script type="module">
+    let isSearching = false;
+    let stopRequested = false;
+    let filesScanned = 0;
+    let matchesFound = 0;
+    let totalFilesToScan = 0;
+    let scannedFilesCount = 0;
+
+    pdfjsLib.GlobalWorkerOptions.workerSrc = `js/pdf.worker.mjs`;
+
+    const searchStringInput = document.getElementById('searchString');
+    const directoryPathInput = document.getElementById('directoryPath');
+    const selectDirBtn = document.getElementById('selectDirBtn');
+    const startSearchBtn = document.getElementById('startSearchBtn');
+    const stopSearchBtn = document.getElementById('stopSearchBtn');
+    const progressBar = document.getElementById('progressBar');
+    const progressText = document.getElementById('progressText');
+    const resultsTableBody = document.querySelector('#resultsTable tbody');
+    const filesScannedEl = document.getElementById('filesScanned');
+    const matchesFoundEl = document.getElementById('matchesFound');
+    const searchStatusEl = document.getElementById('searchStatus');
+
+    // --- UI Update Functions ---
+    function updateStats() {
+        filesScannedEl.textContent = `Prehľadaných súborov: ${filesScanned}`;
+        matchesFoundEl.textContent = `Nájdených zhôd: ${matchesFound}`;
+    }
+
+    function setStatus(text) {
+        searchStatusEl.textContent = `Stav: ${text}`;
+    }
+
+    function updateProgressBar(value, text = '') {
+        const percentage = Math.round(value * 100);
+        progressBar.style.width = `${percentage}%`;
+        progressText.textContent = text || `${percentage}%`;
+    }
+
+    function addResult(file, path, options = {}) {
+        const {isOcr = false, isFailed = false} = options;
+        const row = document.createElement('tr');
+
+        let fileNameCell = file;
+        if (isOcr) {
+            fileNameCell += ' (OCR)';
+        }
+
+        const button = document.createElement('button');
+        button.textContent = 'Ukázať';
+        button.addEventListener('click', () => {
+            showInFolder(path);
+        });
+        row.innerHTML = `
+        <td>${fileNameCell}</td>
+        <td>${path}</td>
+      `;
+        const buttonRow = document.createElement('td');
+        buttonRow.appendChild(button);
+        row.appendChild(buttonRow);
+        if (isFailed) {
+            row.classList.add('failed');
+        }
+        if (isOcr) {
+            row.classList.add('ocr-success');
+        }
+        resultsTableBody.appendChild(row);
+    }
+
+    function resetUI() {
+        filesScanned = 0;
+        matchesFound = 0;
+        scannedFilesCount = 0;
+        totalFilesToScan = 0;
+        stopRequested = false;
+        resultsTableBody.innerHTML = '';
+        updateStats();
+        setStatus('Nečinný');
+        updateProgressBar(0, 'Čaká sa...');
+        startSearchBtn.disabled = !directoryPathInput.value;
+        stopSearchBtn.disabled = true;
+    }
+
+    /**
+     * Extracts text from a DOCX file's binary content.
+     * @param {ArrayBuffer} arrayBuffer - The binary content of the .docx file.
+     * @returns {Promise<Object>} A promise that resolves with the extracted text.
+     */
+    async function getTextFromDocx(arrayBuffer) {
+        try {
+            const result = await mammoth.extractRawText({arrayBuffer});
+            return {text: result.value, wasOcr: false};
+        } catch (error) {
+            console.error("Error parsing DOCX:", error);
+            return {text: '', wasOcr: false, error: true};
+        }
+    }
+
+    /**
+     * Extracts text from a PDF file's binary content.
+     * @param {ArrayBuffer} arrayBuffer - The binary content of the .pdf file.
+     * @returns {Promise<Object>} A promise that resolves with the extracted text.
+     */
+    async function getTextFromPdf(arrayBuffer) {
+        try {
+            const pdf = await pdfjsLib.getDocument({data: arrayBuffer}).promise;
+            let fullText = '';
+
+            for (let i = 1; i <= pdf.numPages; i++) {
+                if (stopRequested) return {text: '', wasOcr: false};
+                const page = await pdf.getPage(i);
+                const textContent = await page.getTextContent();
+                fullText += textContent.items.map(item => item.str).join(' ');
+            }
+
+            // OCR fallback
+            if (fullText.trim().length < 20) {
+                setStatus('Žiadny text nenájdený, skúšam OCR (môže to chvíľu trvať)...');
+                fullText = '';
+                const canvas = document.getElementById('ocrCanvas');
+                const context = canvas.getContext('2d');
+
+                for (let i = 1; i <= pdf.numPages; i++) {
+                    if (stopRequested) return {text: '', wasOcr: true};
+                    setStatus(`OCR na strane ${i}/${pdf.numPages}...`);
+
+                    const page = await pdf.getPage(i);
+                    const viewport = page.getViewport({scale: 2.0});
+                    canvas.height = viewport.height;
+                    canvas.width = viewport.width;
+
+                    await page.render({canvasContext: context, viewport: viewport}).promise;
+
+                    const {data: {text}} = await Tesseract.recognize(canvas, 'ces+slk'); // Languages
+                    fullText += text + '\n';
+                }
+                return {text: fullText, wasOcr: true};
+            }
+
+            return {text: fullText, wasOcr: false};
+
+        } catch (error) {
+            console.error("Error parsing PDF:", error);
+            return {text: '', wasOcr: false, error: true};
+        }
+    }
+
+    /**
+     * Counts the total number of PDF and DOCX files in a directory (recursively)
+     * @param {string} dirPath - The path of the directory to scan.
+     * @returns {Promise<number>} A promise that resolves with the count.
+     */
+    async function countFiles(dirPath) {
+        let count = 0;
+        try {
+            const entries = await Neutralino.filesystem.readDirectory(dirPath);
+            for (const entry of entries) {
+                if (stopRequested) return count;
+
+                if (entry.type === 'DIRECTORY' && entry.entry !== '.' && entry.entry !== '..') {
+                    count += await countFiles(`${dirPath}/${entry.entry}`);
+                } else if (entry.type === 'FILE') {
+                    const lowerCaseEntry = entry.entry.toLowerCase();
+                    if (lowerCaseEntry.endsWith('.docx') || lowerCaseEntry.endsWith('.pdf')) {
+                        count++;
+                    }
+                }
+            }
+        } catch (e) {
+            console.error(`Error counting files in ${dirPath}:`, e);
+        }
+        return count;
+    }
+
+    /**
+     * Recursively scans a directory for .docx and .pdf files and searches for a string.
+     * @param {string} dirPath - The path of the directory to scan.
+     * @param {string} searchTerm - The string to search for.
+     */
+    async function searchDirectory(dirPath, searchTerm) {
+        if (stopRequested) return;
+
+        try {
+            const entries = await Neutralino.filesystem.readDirectory(dirPath);
+            for (const entry of entries) {
+                if (stopRequested) {
+                    setStatus('Hľadanie zastavené používateľom.');
+                    return;
+                }
+
+                if (entry.type === 'DIRECTORY' && entry.entry !== '.' && entry.entry !== '..') {
+                    await searchDirectory(`${dirPath}/${entry.entry}`, searchTerm);
+                } else if (entry.type === 'FILE') {
+                    const lowerCaseEntry = entry.entry.toLowerCase();
+                    if (lowerCaseEntry.endsWith('.docx') || lowerCaseEntry.endsWith('.pdf')) {
+                        filesScanned++;
+                        scannedFilesCount++;
+
+                        const originalStatus = `Skenuje sa: ${entry.entry}`;
+                        setStatus(originalStatus);
+
+                        // Update progress
+                        if (totalFilesToScan > 0) {
+                            updateProgressBar(scannedFilesCount / totalFilesToScan, `Skenuje sa: ${entry.entry}`);
+                        }
+
+                        updateStats();
+                        setStatus(`Skenuje sa: ${entry.entry}`);
+
+                        const filePath = `${dirPath}/${entry.entry}`;
+                        try {
+                            const fileData = await Neutralino.filesystem.readBinaryFile(filePath);
+                            const arrayBuffer = new Uint8Array(fileData).buffer;
+                            let result;
+
+                            if (lowerCaseEntry.endsWith('.docx')) {
+                                result = await getTextFromDocx(arrayBuffer);
+                            } else if (lowerCaseEntry.endsWith('.pdf')) {
+                                result = await getTextFromPdf(arrayBuffer);
+                            }
+                            setStatus(originalStatus);
+
+                            if (result && result.text && result.text.toLowerCase().includes(searchTerm.toLowerCase())) {
+                                matchesFound++;
+                                updateStats();
+                                addResult(entry.entry, filePath, {isOcr: result.wasOcr, isFailed: result.error});
+                            }
+                        } catch (readError) {
+                            console.error(`Could not read or parse file: ${filePath}`, readError);
+                            addResult(entry.entry, filePath, {isFailed: true});
+                        }
+                    }
+                }
+            }
+        } catch (e) {
+            console.error(`Error reading directory ${dirPath}:`, e);
+            await Neutralino.os.showMessageBox('Chyba', `Nepodarilo sa načítať priečinok: ${dirPath}. Skontrolujte oprávnenia.`, Neutralino.os.MessageBoxChoice.OK);
+        }
+    }
+
+    selectDirBtn.addEventListener('click', async () => {
+        try {
+            const folder = await Neutralino.os.showFolderDialog('Vyberte priečinok na prehľadanie');
+            if (folder) {
+                directoryPathInput.value = folder;
+                startSearchBtn.disabled = false;
+            }
+        } catch (e) {
+            console.error("Folder dialog error or cancelled:", e);
+        }
+    });
+
+    startSearchBtn.addEventListener('click', async () => {
+        const dir = directoryPathInput.value;
+        const term = searchStringInput.value.trim();
+
+        if (!dir || !term) {
+            await Neutralino.os.showMessageBox('Chýbajúce informácie', 'Prosím, vyberte priečinok a zadajte hľadaný výraz.', 'OK');
+            return;
+        }
+
+        isSearching = true;
+        stopRequested = false;
+        startSearchBtn.disabled = true;
+        stopSearchBtn.disabled = false;
+        selectDirBtn.disabled = true;
+        searchStringInput.disabled = true;
+        resultsTableBody.innerHTML = '';
+        filesScanned = 0;
+        matchesFound = 0;
+        scannedFilesCount = 0;
+        updateStats();
+        updateProgressBar(0, 'Počítajú sa súbory...');
+        setStatus('Počítajú sa súbory...');
+
+        try {
+            totalFilesToScan = await countFiles(dir);
+            setStatus('Vyhľadáva sa...');
+
+            if (totalFilesToScan === 0) {
+                setStatus('Nenašli sa žiadne súbory PDF alebo DOCX.');
+                updateProgressBar(1, 'Hotovo');
+                startSearchBtn.disabled = false;
+                stopSearchBtn.disabled = true;
+                selectDirBtn.disabled = false;
+                searchStringInput.disabled = false;
+                return;
+            }
+
+            setTimeout(async () => {
+                await searchDirectory(dir, term);
+
+                isSearching = false;
+                setStatus(stopRequested ? 'Zastavené' : 'Hľadanie dokončené.');
+                updateProgressBar(1, stopRequested ? 'Zastavené' : 'Hotovo');
+                startSearchBtn.disabled = false;
+                stopSearchBtn.disabled = true;
+                selectDirBtn.disabled = false;
+                searchStringInput.disabled = false;
+            }, 100);
+        } catch (error) {
+            console.error("Error counting files:", error);
+            setStatus('Chyba pri počítaní súborov');
+            startSearchBtn.disabled = false;
+            stopSearchBtn.disabled = true;
+            selectDirBtn.disabled = false;
+            searchStringInput.disabled = false;
+        }
+    });
+
+    stopSearchBtn.addEventListener('click', () => {
+        if (isSearching) {
+            stopRequested = true;
+            setStatus('Zastavuje sa...');
+            stopSearchBtn.disabled = true;
+        }
+    });
+
+    searchStringInput.addEventListener('input', () => {
+        startSearchBtn.disabled = !(directoryPathInput.value && searchStringInput.value.trim());
+    });
+
+    function showInFolder(path) {
+        const windowsPath = path.replace(/\//g, '\\');
+        Neutralino.os.execCommand(`explorer /select,"${windowsPath}"`).catch(e => {
+            console.error("Error selecting file with explorer:", e);
+        });
+    }
+
+    resetUI();
+</script>
+</body>
+</html>
