@@ -104,6 +104,10 @@
                            placeholder="Vyberte priečinok...">
                     <button id="selectDirBtn">Prehliadať...</button>
                 </div>
+                <div class="field-row" style="margin-top: 8px;">
+                    <input id="skipPdfIfDocxMatch" type="checkbox" checked>
+                    <label for="skipPdfIfDocxMatch">Preskočiť .pdf, ak sa zhoda našla v rovnomennom .docx súbore</label>
+                </div>
             </fieldset>
 
             <div class="progress-bar-container">
@@ -164,6 +168,7 @@
     const filesScannedEl = document.getElementById('filesScanned');
     const matchesFoundEl = document.getElementById('matchesFound');
     const searchStatusEl = document.getElementById('searchStatus');
+    const skipPdfIfDocxMatchCheckbox = document.getElementById('skipPdfIfDocxMatch');
 
     // --- UI Update Functions ---
     function updateStats() {
@@ -290,7 +295,8 @@
     }
 
     /**
-     * Counts the total number of PDF and DOCX files in a directory (recursively)
+     * Counts the total number of PDF and DOCX files in a directory (recursively).
+     * PDFs are always counted last within each directory to match scan order.
      * @param {string} dirPath - The path of the directory to scan.
      * @returns {Promise<number>} A promise that resolves with the count.
      */
@@ -317,65 +323,144 @@
     }
 
     /**
+     * Returns the base name of a file without its extension.
+     * @param {string} filename
+     * @returns {string}
+     */
+    function getBaseName(filename) {
+        return filename.replace(/\.[^/.]+$/, '');
+    }
+
+    /**
      * Recursively scans a directory for .docx and .pdf files and searches for a string.
+     * DOCX files are always processed before PDF files within each directory.
+     * If the "skip PDF" option is enabled and a match was found in a DOCX file with the
+     * same base name as a PDF file, that PDF is skipped.
+     *
      * @param {string} dirPath - The path of the directory to scan.
      * @param {string} searchTerm - The string to search for.
+     * @param {Set<string>} matchedDocxBaseNames - Base names (without extension) of DOCX
+     *        files where the search term was found, passed down for PDF skipping logic.
      */
-    async function searchDirectory(dirPath, searchTerm) {
+    async function searchDirectory(dirPath, searchTerm, matchedDocxBaseNames = new Set()) {
         if (stopRequested) return;
+
+        const skipPdfIfDocxMatch = skipPdfIfDocxMatchCheckbox.checked;
 
         try {
             const entries = await Neutralino.filesystem.readDirectory(dirPath);
+
+            // Separate entries into: subdirectories, DOCX files, PDF files
+            const subdirs = [];
+            const docxFiles = [];
+            const pdfFiles = [];
+
             for (const entry of entries) {
+                if (entry.entry === '.' || entry.entry === '..') continue;
+
+                if (entry.type === 'DIRECTORY') {
+                    subdirs.push(entry);
+                } else if (entry.type === 'FILE') {
+                    const lowerName = entry.entry.toLowerCase();
+                    if (lowerName.endsWith('.docx')) {
+                        docxFiles.push(entry);
+                    } else if (lowerName.endsWith('.pdf')) {
+                        pdfFiles.push(entry);
+                    }
+                }
+            }
+
+            // Process subdirectories first (passing a fresh Set per subdirectory scope)
+            for (const subdir of subdirs) {
+                if (stopRequested) {
+                    setStatus('Hľadanie zastavené používateľom.');
+                    return;
+                }
+                await searchDirectory(`${dirPath}/${subdir.entry}`, searchTerm, new Set());
+            }
+
+            // Helper to process a single file entry
+            async function processFile(entry) {
+                if (stopRequested) return;
+
+                filesScanned++;
+                scannedFilesCount++;
+
+                const originalStatus = `Skenuje sa: ${entry.entry}`;
+                setStatus(originalStatus);
+
+                if (totalFilesToScan > 0) {
+                    updateProgressBar(scannedFilesCount / totalFilesToScan, `Skenuje sa: ${entry.entry}`);
+                }
+
+                updateStats();
+
+                const filePath = `${dirPath}/${entry.entry}`;
+                const lowerName = entry.entry.toLowerCase();
+
+                try {
+                    const fileData = await Neutralino.filesystem.readBinaryFile(filePath);
+                    const arrayBuffer = new Uint8Array(fileData).buffer;
+                    let result;
+
+                    if (lowerName.endsWith('.docx')) {
+                        result = await getTextFromDocx(arrayBuffer);
+                    } else if (lowerName.endsWith('.pdf')) {
+                        result = await getTextFromPdf(arrayBuffer);
+                    }
+
+                    setStatus(originalStatus);
+
+                    if (result && result.text && result.text.toLowerCase().includes(searchTerm.toLowerCase())) {
+                        matchesFound++;
+                        updateStats();
+                        addResult(entry.entry, filePath, {isOcr: result.wasOcr, isFailed: result.error});
+
+                        // Track DOCX matches for PDF skipping
+                        if (lowerName.endsWith('.docx')) {
+                            matchedDocxBaseNames.add(getBaseName(entry.entry.toLowerCase()));
+                        }
+                    }
+                } catch (readError) {
+                    console.error(`Could not read or parse file: ${filePath}`, readError);
+                    addResult(entry.entry, filePath, {isFailed: true});
+                }
+            }
+
+            // Process DOCX files first
+            for (const entry of docxFiles) {
+                if (stopRequested) {
+                    setStatus('Hľadanie zastavené používateľom.');
+                    return;
+                }
+                await processFile(entry);
+            }
+
+            // Process PDF files last
+            for (const entry of pdfFiles) {
                 if (stopRequested) {
                     setStatus('Hľadanie zastavené používateľom.');
                     return;
                 }
 
-                if (entry.type === 'DIRECTORY' && entry.entry !== '.' && entry.entry !== '..') {
-                    await searchDirectory(`${dirPath}/${entry.entry}`, searchTerm);
-                } else if (entry.type === 'FILE') {
-                    const lowerCaseEntry = entry.entry.toLowerCase();
-                    if (lowerCaseEntry.endsWith('.docx') || lowerCaseEntry.endsWith('.pdf')) {
+                // Skip PDF if the option is enabled and a matching DOCX was already found
+                if (skipPdfIfDocxMatch) {
+                    const pdfBaseName = getBaseName(entry.entry.toLowerCase());
+                    if (matchedDocxBaseNames.has(pdfBaseName)) {
                         filesScanned++;
                         scannedFilesCount++;
-
-                        const originalStatus = `Skenuje sa: ${entry.entry}`;
-                        setStatus(originalStatus);
-
-                        // Update progress
                         if (totalFilesToScan > 0) {
-                            updateProgressBar(scannedFilesCount / totalFilesToScan, `Skenuje sa: ${entry.entry}`);
+                            updateProgressBar(scannedFilesCount / totalFilesToScan, `Preskakuje sa: ${entry.entry}`);
                         }
-
                         updateStats();
-                        setStatus(`Skenuje sa: ${entry.entry}`);
-
-                        const filePath = `${dirPath}/${entry.entry}`;
-                        try {
-                            const fileData = await Neutralino.filesystem.readBinaryFile(filePath);
-                            const arrayBuffer = new Uint8Array(fileData).buffer;
-                            let result;
-
-                            if (lowerCaseEntry.endsWith('.docx')) {
-                                result = await getTextFromDocx(arrayBuffer);
-                            } else if (lowerCaseEntry.endsWith('.pdf')) {
-                                result = await getTextFromPdf(arrayBuffer);
-                            }
-                            setStatus(originalStatus);
-
-                            if (result && result.text && result.text.toLowerCase().includes(searchTerm.toLowerCase())) {
-                                matchesFound++;
-                                updateStats();
-                                addResult(entry.entry, filePath, {isOcr: result.wasOcr, isFailed: result.error});
-                            }
-                        } catch (readError) {
-                            console.error(`Could not read or parse file: ${filePath}`, readError);
-                            addResult(entry.entry, filePath, {isFailed: true});
-                        }
+                        setStatus(`Preskakuje sa (zhoda v DOCX): ${entry.entry}`);
+                        continue;
                     }
                 }
+
+                await processFile(entry);
             }
+
         } catch (e) {
             console.error(`Error reading directory ${dirPath}:`, e);
             await Neutralino.os.showMessageBox('Chyba', `Nepodarilo sa načítať priečinok: ${dirPath}. Skontrolujte oprávnenia.`, Neutralino.os.MessageBoxChoice.OK);
@@ -409,6 +494,7 @@
         stopSearchBtn.disabled = false;
         selectDirBtn.disabled = true;
         searchStringInput.disabled = true;
+        skipPdfIfDocxMatchCheckbox.disabled = true;
         resultsTableBody.innerHTML = '';
         filesScanned = 0;
         matchesFound = 0;
@@ -428,11 +514,12 @@
                 stopSearchBtn.disabled = true;
                 selectDirBtn.disabled = false;
                 searchStringInput.disabled = false;
+                skipPdfIfDocxMatchCheckbox.disabled = false;
                 return;
             }
 
             setTimeout(async () => {
-                await searchDirectory(dir, term);
+                await searchDirectory(dir, term, new Set());
 
                 isSearching = false;
                 setStatus(stopRequested ? 'Zastavené' : 'Hľadanie dokončené.');
@@ -441,6 +528,7 @@
                 stopSearchBtn.disabled = true;
                 selectDirBtn.disabled = false;
                 searchStringInput.disabled = false;
+                skipPdfIfDocxMatchCheckbox.disabled = false;
             }, 100);
         } catch (error) {
             console.error("Error counting files:", error);
@@ -449,6 +537,7 @@
             stopSearchBtn.disabled = true;
             selectDirBtn.disabled = false;
             searchStringInput.disabled = false;
+            skipPdfIfDocxMatchCheckbox.disabled = false;
         }
     });
 
