@@ -64,6 +64,7 @@ cd stringsearch
 With the NeutralinoJS CLI installed, you can run the application in developer mode:
 
 ```bash
+neu update --latest
 neu run
 ```
 

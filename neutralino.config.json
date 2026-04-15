@@ -1,7 +1,7 @@
 {
   "$schema": "https://neutralino.js.org/schemas/neutralino.config.json",
   "applicationId": "js.neutralino.file-searcher",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "defaultMode": "window",
   "port": 0,
   "url": "/",
@@ -23,9 +23,9 @@
     "window": {
       "title": "Prehľadávač obsahu súborov",
       "width": 750,
-      "height": 550,
+      "height": 570,
       "minWidth": 750,
-      "minHeight": 550,
+      "minHeight": 570,
       "fullScreen": false,
       "alwaysOnTop": false,
       "icon": "/resources/icons/appIcon.png",
@@ -53,7 +53,7 @@
     },
     "chrome": {
       "width": 800,
-      "height": 500,
+      "height": 580,
       "args": "--user-agent=\"Neutralinojs chrome mode\"",
       "nativeBlockList": [
         "filesystem.*",
@@ -66,7 +66,7 @@
     "resourcesPath": "/resources/",
     "extensionsPath": "/extensions/",
     "clientLibrary": "/resources/js/neutralino.js",
-    "binaryVersion": "6.2.0",
-    "clientVersion": "6.2.0"
+    "binaryVersion": "6.7.0",
+    "clientVersion": "6.7.0"
   }
 }
